@@ -1,4 +1,7 @@
+import json
+
 import functions_framework
+from google.api_core.exceptions import NotFound
 from google.cloud import storage
 
 BUCKET_NAME = "bu-cs528-your-chwasam-hw2"
@@ -31,7 +34,18 @@ def serve_file(request):
     print("Requested file: " + filename)
 
     blob = bucket.blob(BLOB_PREFIX + filename)
-    content = blob.download_as_text()
+    try:
+        content = blob.download_as_text()
+    except NotFound:
+        print(json.dumps({
+            "severity": "WARNING",
+            "message": "File not found",
+            "filename": filename,
+            "method": request.method,
+            "path": request.path,
+        }))
+        print("404: " + filename + " not found")
+        return "Not Found", 404
 
     print("Served file: " + filename)
     return content, 200
