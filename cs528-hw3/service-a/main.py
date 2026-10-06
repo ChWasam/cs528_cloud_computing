@@ -28,7 +28,13 @@ def serve_file(request):
         data = request.get_json(silent=True) or {}
         filename = data.get("filename") or request.form.get("filename", "")
     else:
-        print("Unsupported method: " + request.method)
+        print(json.dumps({
+            "severity": "WARNING",
+            "message": "Unsupported method",
+            "method": request.method,
+            "path": request.path,
+        }))
+        print("501: " + request.method + " not implemented")
         return "Unsupported method", 501
 
     print("Requested file: " + filename)
