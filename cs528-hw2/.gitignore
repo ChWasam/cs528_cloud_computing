@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+/utils/
+
+
 # Test cache
 .pytest_cache/
 
