@@ -15,8 +15,7 @@ subscription_path = subscriber.subscription_path(PROJECT_ID, SUBSCRIPTION_NAME)
 storage_client = storage.Client(project=PROJECT_ID)
 bucket = storage_client.bucket(BUCKET_NAME)
 
-# Pub/Sub delivers messages on background threads; this lock keeps concurrent
-# log appends from racing each other and overwriting one another's write.
+
 log_lock = threading.Lock()
 
 
