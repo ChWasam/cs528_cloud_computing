@@ -1,0 +1,247 @@
+# CS528 HW4 Report
+
+## GitHub Repository
+
+(TODO: link to this repo, cs528-hw4 subdirectory, once pushed)
+
+## Resource Names Used
+
+| Resource                        | Value |
+| -------------------------------- | ----- |
+| GCP Project                      | `ece-528-cloud-computing-507521` |
+| HW2 Bucket (source files)        | `bu-cs528-your-chwasam-hw2` (blobs under `data/` prefix) |
+| Region                           | `us-central1` |
+| Web server VM                    | `cs528-hw4-webserver` (`e2-micro`, `us-central1-a`) |
+| Web server static IP              | `cs528-hw4-webserver-ip` (`35.208.204.196`, regional, Standard tier) |
+| Web server service account       | `cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com` (`roles/storage.objectViewer` on the bucket, `roles/logging.logWriter` on the project) |
+| Firewall rule                    | `cs528-hw4-allow-http` (tcp:80, `0.0.0.0/0`, target tag `hw4-webserver`) |
+| Forbidden-country service VM     | TBD |
+| Client VM                        | `cs528-hw4-client` (`e2-micro`, `us-central1-a`, Ubuntu 24.04 LTS, no service account) |
+
+---
+
+## Step 1: Python Web Server on a VM (GET/POST, static IP, startup script, dedicated service account)
+
+**Code:** `service-a/main.py` — stdlib `http.server.HTTPServer` (single-threaded,
+not Flask) on port 80. GET reads the filename from the path; POST reads it
+from a JSON or form-encoded body. Serves the blob from
+`bu-cs528-your-chwasam-hw2` and returns 200 + contents. `google-cloud-logging`
+wired via `setup_logging()` so `logging.*` calls reach Cloud Logging (plain
+`print`/stderr is not auto-captured on a VM, unlike Cloud Functions).
+
+**Startup:** `service-a/startup-script.sh`, passed via
+`--metadata-from-file=startup-script=...`. Pulls `main.py` and
+`requirements.txt` from instance metadata (`main-py`, `requirements-txt`
+keys), `pip install`s, then installs/starts a small systemd unit
+(`cs528-hw4-fileservice.service`, `Restart=always`) that runs the server.
+A plain `nohup ... &` was tried first but doesn't survive: the startup
+script runs inside `google-startup-scripts.service`, and systemd kills
+everything left in that unit's cgroup once it "finishes" — nohup only
+blocks `SIGHUP`, not a cgroup kill. The systemd unit sidesteps that since
+it's its own independent unit. Re-runs on every boot since GCE re-executes
+the startup script each time (`enable --now` + `restart` is idempotent).
+
+**Setup commands:**
+
+```bash
+gcloud iam service-accounts create cs528-hw4-file-service \
+  --display-name="CS528 HW4 File Service"
+
+gcloud storage buckets add-iam-policy-binding gs://bu-cs528-your-chwasam-hw2 \
+  --member="serviceAccount:cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer"
+
+gcloud compute addresses create cs528-hw4-webserver-ip \
+  --region=us-central1 \
+  --network-tier=Standard
+
+gcloud compute firewall-rules create cs528-hw4-allow-http \
+  --direction=INGRESS --action=ALLOW --rules=tcp:80 \
+  --source-ranges=0.0.0.0/0 --target-tags=hw4-webserver
+
+gcloud compute instances create cs528-hw4-webserver \
+  --zone=us-central1-a \
+  --machine-type=e2-micro \
+  --image-family=debian-12 --image-project=debian-cloud \
+  --address=cs528-hw4-webserver-ip \
+  --network-tier=Standard \
+  --service-account=cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com \
+  --scopes=cloud-platform \
+  --tags=hw4-webserver \
+  --metadata-from-file=startup-script=service-a/startup-script.sh,main-py=service-a/main.py,requirements-txt=service-a/requirements.txt
+```
+
+**Verification:** GET via browser to `http://35.208.204.196/0.html` returns
+200 + file contents.
+
+![Step 1 - browser GET 200](SS/step1-browser-get-200.png)
+
+## Step 2: 404 for Non-Existent Files (structured log, severity WARNING)
+
+**Code:** `_serve_file` catches `google.api_core.exceptions.NotFound` around
+the blob download, logs `logging.warning(...)` with
+`extra={"json_fields": {filename, method, path}}` (so Cloud Logging stores
+it as structured `jsonPayload`, not a plain string), and responds 404 +
+`Not Found`.
+
+**IAM:** the service account also needed `roles/logging.logWriter` on the
+project (granted via `gcloud projects add-iam-policy-binding`) — without it,
+`setup_logging()`'s background thread fails to ship entries.
+
+**Verification:**
+
+```bash
+curl -i http://35.208.204.196/does-not-exist.html
+```
+`HTTP/1.0 404 Not Found` + body `Not Found`.
+
+Browser: `http://35.208.204.196/000000000.html` → "Not Found".
+
+![Step 2 - browser 404](SS/step2-browser-404.png)
+
+**Cloud Logging evidence:**
+
+```bash
+gcloud logging read 'resource.type="gce_instance" AND severity=WARNING' --limit=5 --format=json
+```
+
+```json
+{
+  "jsonPayload": {
+    "filename": "000000000.html",
+    "message": "File not found: 000000000.html",
+    "method": "GET",
+    "path": "/000000000.html"
+  },
+  "severity": "WARNING",
+  "sourceLocation": {"file": "/opt/cs528-hw4/main.py", "function": "_serve_file", "line": "43"}
+}
+```
+
+![Step 2 - Cloud Logging WARNING entry](SS/step2-cloud-logging-warning.png)
+
+## Step 3: 501 for Unsupported HTTP Methods (severity ERROR)
+
+**Code:** no new `do_X` handlers needed — `BaseHTTPRequestHandler` already
+returns 501 by default for any method without a `do_X` method defined,
+which covers all 7 required methods (PUT, DELETE, HEAD, CONNECT, OPTIONS,
+TRACE, PATCH). Overrode `log_error` (only reached via that default
+`send_error(501, ...)` path — GET/POST/404 never call it) to log
+`logging.error(...)` with `extra={"json_fields": {method, path}}`.
+
+**Verification** (status code only, one request per method):
+
+| Method | Status |
+| --- | --- |
+| GET `/0.html` | 200 |
+| POST `/` (JSON body) | 200 |
+| GET `/does-not-exist.html` | 404 |
+| PUT | 501 |
+| DELETE | 501 |
+| HEAD | 501 |
+| CONNECT | 501 |
+| OPTIONS | 501 |
+| TRACE | 501 |
+| PATCH | 501 |
+
+**Cloud Logging evidence:**
+
+```bash
+gcloud logging read 'resource.type="gce_instance" AND severity=ERROR' --limit=10 \
+  --format="table(timestamp,jsonPayload.method,jsonPayload.message)"
+```
+
+```
+TIMESTAMP                    METHOD   MESSAGE
+2026-10-13T21:58:30Z         HEAD     Unsupported method: HEAD
+2026-10-13T21:58:24Z         PATCH    Unsupported method: PATCH
+2026-10-13T21:58:17Z         TRACE    Unsupported method: TRACE
+2026-10-13T21:58:05Z         OPTIONS  Unsupported method: OPTIONS
+2026-10-13T21:57:56Z         CONNECT  Unsupported method: CONNECT
+2026-10-13T21:57:30Z         HEAD     Unsupported method: HEAD
+2026-10-13T21:57:24Z         DELETE   Unsupported method: DELETE
+2026-10-13T21:57:07Z         PUT      Unsupported method: PUT
+```
+
+All 7 methods produced a structured ERROR entry with `method`/`path` fields.
+
+![Step 3 - Cloud Logging ERROR entries](SS/step3-cloud-logging-error.png)
+
+## Step 4: 100 Requests via Provided `http-client` (from a separate VM)
+
+**Client VM:** `cs528-hw4-client`, separate from the web server VM, no
+service account (it makes no GCP API calls — only plain HTTP requests to
+the web server's static IP, so it needs zero GCP permissions).
+
+**Binary compatibility issue:** the provided `http-client` is a PyInstaller
+build requiring `GLIBC_2.38`. The client VM was first created on Debian 12
+(glibc 2.36) and the binary failed to run at all. Recreated the VM on
+Ubuntu 24.04 LTS (glibc 2.39) instead — no other part of the assignment
+requires this VM specifically be Debian, so this was the simplest fix
+(vs. patching glibc in place, which risks breaking the whole OS).
+
+**Flags** (from `./http-client --help`): `-s` means "use HTTPS" — since
+our server is plain HTTP on port 80, `-s` is *not* passed, and `-p 80` is
+passed explicitly.
+
+```bash
+gcloud compute instances create cs528-hw4-client \
+  --zone=us-central1-a \
+  --machine-type=e2-micro \
+  --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
+  --no-service-account --no-scopes
+
+gcloud compute scp linux_client/http-client cs528-hw4-client:~/http-client --zone=us-central1-a
+
+gcloud compute ssh cs528-hw4-client --zone=us-central1-a --command="
+  chmod +x ~/http-client
+  ~/http-client -d 35.208.204.196 -b none -w none -i 11999 -p 80 -n 100 -v -t 10 \
+    > http-client-100.log 2>&1
+  grep -oE '^[0-9]{3} ' http-client-100.log | sort | uniq -c"
+```
+
+(`-i 11999` = max file index in the bucket, found via
+`gcloud storage ls gs://bu-cs528-your-chwasam-hw2/data/ | sed 's/.*\///; s/\.html$//' | sort -n | tail -1`.)
+
+**Result:** all 100 requests returned `200`. Full verbose log committed at
+`evidence/http-client-100.log`.
+
+**Cross-check against the server's own logs** (independent confirmation,
+not just the client's view):
+
+```bash
+gcloud logging read 'resource.type="gce_instance" AND logName="projects/ece-528-cloud-computing-507521/logs/python" AND textPayload:"<client external IP>"' --freshness=20m
+```
+
+Exactly 100 matching entries, one-to-one with the 100 requests.
+
+Note: the server's public static IP also receives occasional unrelated
+internet background-scanner traffic (e.g. probes to `/` and `/favicon.ico`
+from random IPs) — expected noise for any service on a public IP, not
+related to this test.
+
+## Step 5: `curl` Demonstrations (404 and 501)
+
+*(to fill in)*
+
+## Step 6: Browser Demonstrations (screenshot per status case)
+
+*(to fill in)*
+
+## Step 7: Forbidden-Country Requests (severity CRITICAL, notify Service 2)
+
+*(to fill in)*
+
+## Step 8: Stress Test (up to 4 concurrent clients, cost, performance graph)
+
+*(to fill in)*
+
+## Step 9: Single Script to Create All VMs and Auto-Start Both Services
+
+*(to fill in)*
+
+---
+
+## AI Disclosure
+
+*(to fill in at the end, listing specific parts where AI assistance was used)*
