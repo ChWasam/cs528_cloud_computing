@@ -269,7 +269,35 @@ status code and the ERROR log, not a specific body.)
 
 ## Step 6: Browser Demonstrations (screenshot per status case)
 
-*(to fill in)*
+A plain address-bar navigation can only issue GET, so POST/PUT were
+demonstrated via the browser's own DevTools Console (`fetch()`) — still the
+browser, just its built-in JS runtime, same approach as HW3.
+
+**GET → 200** — navigating to `http://35.208.204.196/0.html` renders the
+file contents (same screenshot as Step 1).
+
+![GET 200](SS/step1-browser-get-200.png)
+
+**GET → 404** — navigating to a non-existent file renders "Not Found"
+(same screenshot as Step 2).
+
+![GET 404](SS/step2-browser-404.png)
+
+**POST → 200** — DevTools Console:
+```js
+fetch('http://35.208.204.196/', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({filename:'0.html'})}).then(r=>r.text().then(t=>console.log(r.status, t.slice(0,80))))
+```
+Console shows `200` + start of file content.
+
+![POST 200](SS/step6-browser-post-200.png)
+
+**PUT → 501** — DevTools Console:
+```js
+fetch('http://35.208.204.196/0.html', {method:'PUT'}).then(r=>r.text().then(t=>console.log(r.status, t.slice(0,80))))
+```
+Console shows `PUT ... 501 (Unsupported method ('PUT'))`.
+
+![PUT 501](SS/step6-browser-501.png)
 
 ## Step 7: Forbidden-Country Requests (severity CRITICAL, notify Service 2)
 
