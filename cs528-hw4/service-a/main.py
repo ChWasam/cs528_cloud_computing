@@ -60,6 +60,16 @@ class FileRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         logging.info("%s - %s", self.address_string(), format % args)
 
+    def log_error(self, format, *args):
+        # Only reached via the default send_error(501, ...) path for methods
+        # with no do_X handler (GET/POST/404 are handled explicitly above and
+        # never call send_error).
+        logging.error(
+            "Unsupported method: %s",
+            self.command,
+            extra={"json_fields": {"method": self.command, "path": self.path}},
+        )
+
 
 if __name__ == "__main__":
     # Single-threaded on purpose: requests are handled one at a time, so
