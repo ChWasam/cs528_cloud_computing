@@ -222,7 +222,50 @@ related to this test.
 
 ## Step 5: `curl` Demonstrations (404 and 501)
 
-*(to fill in)*
+All 7 unsupported methods and the 404 case were already status-code-verified
+in Steps 2/3; here are the full responses (headers + body) for one of each.
+
+**404:**
+
+```bash
+curl -i -m 10 http://35.208.204.196/does-not-exist.html
+```
+```
+HTTP/1.0 404 Not Found
+Server: BaseHTTP/0.6 Python/3.11.2
+Content-Type: text/plain; charset=utf-8
+Content-Length: 9
+
+Not Found
+```
+
+**501 (PUT):**
+
+```bash
+curl -i -m 10 -X PUT http://35.208.204.196/0.html
+```
+```
+HTTP/1.0 501 Unsupported method ('PUT')
+Server: BaseHTTP/0.6 Python/3.11.2
+Connection: close
+Content-Type: text/html;charset=utf-8
+Content-Length: 356
+
+<!DOCTYPE HTML>
+<html lang="en">
+<head><title>Error response</title></head>
+<body>
+    <h1>Error response</h1>
+    <p>Error code: 501</p>
+    <p>Message: Unsupported method ('PUT').</p>
+    <p>Error code explanation: 501 - Server does not support this operation.</p>
+</body>
+</html>
+```
+
+(The 501 body/title is `BaseHTTPRequestHandler`'s built-in default error
+page — not something we wrote — since the assignment only requires the
+status code and the ERROR log, not a specific body.)
 
 ## Step 6: Browser Demonstrations (screenshot per status case)
 
