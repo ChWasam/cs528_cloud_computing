@@ -3,6 +3,7 @@ import logging
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs
 
+from google.api_core.exceptions import NotFound
 from google.cloud import logging as cloud_logging
 from google.cloud import storage
 
@@ -36,11 +37,22 @@ class FileRequestHandler(BaseHTTPRequestHandler):
 
     def _serve_file(self, filename):
         blob = bucket.blob(BLOB_PREFIX + filename)
-        content = blob.download_as_text()
+        try:
+            content = blob.download_as_text()
+        except NotFound:
+            logging.warning(
+                "File not found: %s",
+                filename,
+                extra={"json_fields": {"filename": filename, "method": self.command, "path": self.path}},
+            )
+            self._respond(404, b"Not Found")
+            return
 
-        body = content.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self._respond(200, content.encode("utf-8"), content_type="text/html; charset=utf-8")
+
+    def _respond(self, status, body, content_type="text/plain; charset=utf-8"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

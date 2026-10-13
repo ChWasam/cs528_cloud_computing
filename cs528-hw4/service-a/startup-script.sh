@@ -12,5 +12,18 @@ apt-get update
 apt-get install -y python3-pip
 pip3 install -r "$APP_DIR/requirements.txt" --break-system-packages
 
-pkill -f "$APP_DIR/main.py" || true
-nohup python3 "$APP_DIR/main.py" > /var/log/cs528-hw4-fileservice.log 2>&1 &
+cat > /etc/systemd/system/cs528-hw4-fileservice.service <<EOF
+[Unit]
+Description=CS528 HW4 File Service
+
+[Service]
+ExecStart=/usr/bin/python3 $APP_DIR/main.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now cs528-hw4-fileservice
+systemctl restart cs528-hw4-fileservice
