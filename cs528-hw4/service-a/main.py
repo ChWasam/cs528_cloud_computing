@@ -5,17 +5,35 @@ from urllib.parse import parse_qs
 
 from google.api_core.exceptions import NotFound
 from google.cloud import logging as cloud_logging
+from google.cloud import pubsub_v1
 from google.cloud import storage
 
 PROJECT_ID = "ece-528-cloud-computing-507521"
 BUCKET_NAME = "bu-cs528-your-chwasam-hw2"
 BLOB_PREFIX = "data/"
 PORT = 80
+FORBIDDEN_TOPIC = "cs528-hw4-forbidden-requests"
+
+# Countries the US bans export of sensitive cryptographic material to.
+FORBIDDEN_COUNTRIES = {
+    "North Korea",
+    "Iran",
+    "Cuba",
+    "Myanmar",
+    "Iraq",
+    "Libya",
+    "Sudan",
+    "Zimbabwe",
+    "Syria",
+}
 
 cloud_logging.Client().setup_logging()
 
 storage_client = storage.Client(project=PROJECT_ID)
 bucket = storage_client.bucket(BUCKET_NAME)
+
+publisher = pubsub_v1.PublisherClient()
+topic_path = publisher.topic_path(PROJECT_ID, FORBIDDEN_TOPIC)
 
 
 def _filename_from_post_body(content_type, body):
@@ -36,6 +54,25 @@ class FileRequestHandler(BaseHTTPRequestHandler):
         self._serve_file(filename)
 
     def _serve_file(self, filename):
+        country = self.headers.get("X-country")
+        if country in FORBIDDEN_COUNTRIES:
+            logging.critical(
+                "Forbidden country: %s",
+                country,
+                extra={
+                    "json_fields": {
+                        "country": country,
+                        "filename": filename,
+                        "method": self.command,
+                        "path": self.path,
+                    }
+                },
+            )
+            message = json.dumps({"country": country, "filename": filename}).encode("utf-8")
+            publisher.publish(topic_path, message).result()
+            self._respond(400, b"Permission denied")
+            return
+
         blob = bucket.blob(BLOB_PREFIX + filename)
         try:
             content = blob.download_as_text()

@@ -13,9 +13,12 @@
 | Region                           | `us-central1` |
 | Web server VM                    | `cs528-hw4-webserver` (`e2-micro`, `us-central1-a`) |
 | Web server static IP              | `cs528-hw4-webserver-ip` (`35.208.204.196`, regional, Standard tier) |
-| Web server service account       | `cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com` (`roles/storage.objectViewer` on the bucket, `roles/logging.logWriter` on the project) |
+| Web server service account       | `cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com` (`roles/storage.objectViewer` on the bucket, `roles/logging.logWriter` on the project, `roles/pubsub.publisher` on the forbidden-requests topic) |
 | Firewall rule                    | `cs528-hw4-allow-http` (tcp:80, `0.0.0.0/0`, target tag `hw4-webserver`) |
-| Forbidden-country service VM     | TBD |
+| Pub/Sub topic                    | `cs528-hw4-forbidden-requests` |
+| Pub/Sub subscription              | `cs528-hw4-forbidden-requests-sub` |
+| Forbidden-country service VM     | `cs528-hw4-forbidden-service` (`e2-micro`, `us-central1-a`, no static IP) |
+| Forbidden-country service account | `cs528-hw4-forbidden-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com` (`roles/pubsub.subscriber` on the subscription only) |
 | Client VM                        | `cs528-hw4-client` (`e2-micro`, `us-central1-a`, Ubuntu 24.04 LTS, no service account) |
 
 ---
@@ -301,7 +304,94 @@ Console shows `PUT ... 501 (Unsupported method ('PUT'))`.
 
 ## Step 7: Forbidden-Country Requests (severity CRITICAL, notify Service 2)
 
-*(to fill in)*
+**Design:** VMs have no real geolocation, so (same simulation approach as
+HW3) the client sends a custom `X-country` header which Service A checks
+against the 9-country embargo list. Chose to **block** the request (400
+`Permission denied`) rather than still serve the file, matching the spirit
+of "pretend these files are controlled" — logging it without blocking
+would leave the material "exported" anyway.
+
+**Communication mechanism:** Google Pub/Sub — Service A publishes
+`{country, filename}` to topic `cs528-hw4-forbidden-requests`; Service B
+subscribes via `cs528-hw4-forbidden-requests-sub` and prints to stdout.
+
+**Code (`service-a/main.py`):** `_serve_file` checks `X-country` before
+touching the bucket; on a match, `logging.critical(...)` (structured,
+`json_fields`: country/filename/method/path), publishes to the topic
+(`.result()` waits for ack), then responds 400.
+
+**Code (`service-b/main.py`), new:** `pubsub_v1.SubscriberClient()` opens a
+streaming pull on the subscription; the callback decodes the JSON payload,
+prints `Forbidden request from <country> for file <filename>`, acks.
+Run with `python3 -u` (unbuffered) — plain `print()` is block-buffered
+when stdout isn't a TTY (as under systemd), so without `-u` nothing
+reaches the journal until the buffer fills or the process exits.
+
+**IAM (least privilege):**
+- Service A's SA gained `roles/pubsub.publisher` on the topic only.
+- Service B got its *own* dedicated SA, `cs528-hw4-forbidden-service`,
+  with `roles/pubsub.subscriber` on the subscription — nothing else (no
+  storage or logging access needed, since it only prints to stdout).
+
+**Setup commands:**
+
+```bash
+gcloud pubsub topics create cs528-hw4-forbidden-requests
+gcloud pubsub subscriptions create cs528-hw4-forbidden-requests-sub --topic=cs528-hw4-forbidden-requests
+
+gcloud pubsub topics add-iam-policy-binding cs528-hw4-forbidden-requests \
+  --member="serviceAccount:cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com" \
+  --role="roles/pubsub.publisher"
+
+gcloud iam service-accounts create cs528-hw4-forbidden-service \
+  --display-name="CS528 HW4 Forbidden-Country Service"
+
+gcloud pubsub subscriptions add-iam-policy-binding cs528-hw4-forbidden-requests-sub \
+  --member="serviceAccount:cs528-hw4-forbidden-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com" \
+  --role="roles/pubsub.subscriber"
+
+gcloud compute instances create cs528-hw4-forbidden-service \
+  --zone=us-central1-a \
+  --machine-type=e2-micro \
+  --image-family=debian-12 --image-project=debian-cloud \
+  --service-account=cs528-hw4-forbidden-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com \
+  --scopes=cloud-platform \
+  --metadata-from-file=startup-script=service-b/startup-script.sh,main-py=service-b/main.py,requirements-txt=service-b/requirements.txt
+```
+
+No static IP and no firewall rule for this VM — nothing connects to it
+from outside; it only pulls from Pub/Sub (outbound).
+
+**Verification:**
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -m 10 -H "X-country: Cuba" http://35.208.204.196/1.html
+```
+→ `400`
+
+Cloud Logging (CRITICAL, structured):
+```bash
+gcloud logging read 'resource.type="gce_instance" AND severity=CRITICAL' --limit=3 \
+  --format="table(timestamp,jsonPayload.country,jsonPayload.filename,jsonPayload.message)"
+```
+```
+TIMESTAMP                    COUNTRY  FILENAME  MESSAGE
+2026-10-13T23:28:49Z         Iran     0.html    Forbidden country: Iran
+```
+
+Service B's own stdout (via its systemd journal, on its own VM):
+```bash
+gcloud compute ssh cs528-hw4-forbidden-service --zone=us-central1-a \
+  --command="sudo journalctl -u cs528-hw4-forbidden-service --no-pager | tail -10"
+```
+```
+python3[1238]: Listening for forbidden-country messages on projects/ece-528-cloud-computing-507521/subscriptions/cs528-hw4-forbidden-requests-sub...
+python3[1238]: Forbidden request from Cuba for file 1.html
+```
+
+Confirms the full chain: forbidden request → blocked (400) → CRITICAL log
+on Service A → Pub/Sub → Service B (separate, auto-started 3rd VM) prints
+the notification.
 
 ## Step 8: Stress Test (up to 4 concurrent clients, cost, performance graph)
 
