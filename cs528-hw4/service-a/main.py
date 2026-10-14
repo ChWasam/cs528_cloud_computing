@@ -108,10 +108,17 @@ class FileRequestHandler(BaseHTTPRequestHandler):
         )
 
 
+class FileServer(HTTPServer):
+    # Deliberately small TCP accept backlog (default is 5) so the server
+    # actually starts refusing connections under a handful of concurrent
+    # clients instead of silently queuing everything.
+    request_queue_size = 1
+
+
 if __name__ == "__main__":
     # Single-threaded on purpose: requests are handled one at a time, so
     # capacity under load is governed by request_queue_size (the TCP accept
     # backlog) rather than being hidden behind per-request threads.
-    server = HTTPServer(("", PORT), FileRequestHandler)
+    server = FileServer(("", PORT), FileRequestHandler)
     logging.info("Serving on port %d", PORT)
     server.serve_forever()

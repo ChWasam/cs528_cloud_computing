@@ -395,7 +395,90 @@ the notification.
 
 ## Step 8: Stress Test (up to 4 concurrent clients, cost, performance graph)
 
-*(to fill in)*
+**Smallest VM:** the web server already runs on `e2-micro` since Step 1 —
+the smallest general-purpose Compute Engine machine type, so no resizing
+was needed.
+
+**Deliberately small `request_queue_size`:** per the professor's hint,
+`HTTPServer` derives from `TCPServer` → `BaseServer`, which exposes a
+`request_queue_size` class attribute (TCP accept backlog, default 5). Added
+a tiny subclass in `main.py` setting it to `1`, so the server actually
+starts refusing connections within the ≤4-client budget instead of quietly
+queuing everything:
+```python
+class FileServer(HTTPServer):
+    request_queue_size = 1
+```
+
+**Client behavior without `-v`:** confirmed via a quick dry run — a
+successful request prints nothing to stdout, but a failed/timed-out
+request still prints `Timeout received` regardless of `-v` (that flag only
+controls dumping successful response bodies). So failures can be counted
+from plain stdout without paying the `-v` performance penalty, matching
+the "avoid stdio during stress testing" guidance while still getting a
+failure signal. Used `-t 5` (5s client timeout) so a request stuck behind
+others doesn't wait indefinitely.
+
+**Method:** for each concurrency level (1, 2, 3, 4), ran that many
+concurrent `http-client` processes from the existing `cs528-hw4-client` VM
+("instance of the client" = a running copy of the program, not a separate
+VM) in a loop for a full 3 minutes, while sampling the web server's CPU,
+memory, and network bandwidth every 2s (`stress-test/monitor.sh`, reading
+`/proc/stat`, `free -m`, `/proc/net/dev`). No new VMs created — reused the
+already-running client and web server, keeping cost near zero.
+
+**Results:**
+
+| Concurrent clients | Peak CPU | Peak Memory | Peak Bandwidth | Successful requests (server-side) | Failed (timeout) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 17.4% | 440 MB | 16.23 Mbps | 1614 | 0 |
+| 2 | 5.4% | 429 MB | 20.78 Mbps | 1963 | 0 |
+| 3 | 6.2% | 436 MB | 21.11 Mbps | 1952 | 0 |
+| 4 | 5.9% | 438 MB | 21.73 Mbps | 2137 | **13** |
+
+![Step 8 - performance graph](SS/step8-performance-graph.png)
+
+**Answer — it starts failing at 4 concurrent clients.** 0 failures at 1–3,
+13 timeouts (summed across the 4 client processes) once a 4th concurrent
+client was added. This is a direct, intended consequence of two Step 1/8
+design choices: the server is single-threaded (one request handled at a
+time) and `request_queue_size=1` means only one connection can be queued
+behind it — a 3rd simultaneous connection attempt beyond that gets its SYN
+silently dropped (Linux's default `tcp_abort_on_overflow=0` behavior, not
+an active refusal), which the client experiences as a timeout. With only
+1–3 clients the queue rarely overflows since requests are small/fast; at 4
+it starts overflowing often enough to produce visible failures.
+
+**Why CPU/memory/bandwidth don't scale up much with concurrency:** this
+workload is I/O-bound, not CPU-bound — each request is mostly the server
+waiting on a GCS download, not computing. More concurrent clients mostly
+means more *queued waiting*, not more server-side work, so CPU stays low
+(5–17%) and roughly flat, and memory is dominated by fixed
+Python/interpreter overhead rather than per-request growth. Bandwidth rises
+slightly from 1→2 clients (more simultaneous transfers fill the link) then
+plateaus around 20–22 Mbps — the server's serial processing + 1-deep queue
+caps total throughput regardless of how many clients are waiting, which is
+exactly why extra clients beyond that cap turn into timeouts instead of
+more throughput.
+
+**Cost:**
+- No new VMs were created for this test — it reused the already-running
+  `cs528-hw4-webserver` and `cs528-hw4-client` (both `e2-micro`), so it
+  added no new VM-hours beyond what was already running for the rest of
+  the assignment.
+- Network egress (the cost component that actually scales with this test,
+  since traffic went server → client over the public IP): summed from the
+  monitor logs, totaled **≈0.649 GB** across all 4 runs. GCP's Always Free
+  tier includes 1 GB/month of outbound data to North America — this test
+  used under two-thirds of that, so it fell entirely within the free
+  allowance. (If it had been billed at the standard ~$0.12/GB rate, that
+  would be ≈$0.078 — shown for transparency, not because it was charged.)
+- Compute: even attributing the full ~12.4 minutes of elevated activity
+  (4 × ~3.1 min) to 2 `e2-micro` VMs at the on-demand rate (~$0.0084/hr)
+  comes to a fraction of a cent (~$0.004) — and one of the project's three
+  `e2-micro` VMs already qualifies for the Always Free tier's 1
+  instance/month in `us-central1` regardless.
+- **Net: ≈$0 actual billed cost for this test.**
 
 ## Step 9: Single Script to Create All VMs and Auto-Start Both Services
 
