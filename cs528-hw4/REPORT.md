@@ -88,8 +88,16 @@ it as structured `jsonPayload`, not a plain string), and responds 404 +
 `Not Found`.
 
 **IAM:** the service account also needed `roles/logging.logWriter` on the
-project (granted via `gcloud projects add-iam-policy-binding`) — without it,
-`setup_logging()`'s background thread fails to ship entries.
+project — without it, `setup_logging()`'s background thread fails to ship
+entries (both our app's own logs *and* the GCE guest agent's own
+startup-script logging, which surfaced as a `PermissionDenied` error
+visible in `journalctl` before this was granted):
+
+```bash
+gcloud projects add-iam-policy-binding ece-528-cloud-computing-507521 \
+  --member="serviceAccount:cs528-hw4-file-service@ece-528-cloud-computing-507521.iam.gserviceaccount.com" \
+  --role="roles/logging.logWriter"
+```
 
 **Verification:**
 
