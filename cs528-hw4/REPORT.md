@@ -2,7 +2,7 @@
 
 ## GitHub Repository
 
-(TODO: link to this repo, cs528-hw4 subdirectory, once pushed)
+(https://github.com/ChWasam/cs528_cloud_computing/tree/main/cs528-hw4)
 
 ## Resource Names Used
 
@@ -482,7 +482,54 @@ more throughput.
 
 ## Step 9: Single Script to Create All VMs and Auto-Start Both Services
 
-*(to fill in)*
+**Script:** `deploy.sh` (repo root of `cs528-hw4/`). Consolidates every
+`gcloud` command from Steps 1 and 7 — service accounts, IAM bindings,
+Pub/Sub topic/subscription, static IP, firewall rule, and both VMs — into
+one script. Auto-start on boot is already built into each service's own
+`startup-script.sh` (passed via `--metadata-from-file`), so creating the
+VM is sufficient to get both programs running with no manual step after.
+
+Each command is wrapped in a small `run()` helper that swallows an
+"already exists" failure (`|| echo skipped`) so the script is safe to
+re-run (e.g. if it's interrupted partway, or to recreate just the VMs
+after deleting them) without erroring out on resources that already exist
+from a prior run.
+
+**How to invoke it:**
+
+1. Set the project ID (and bucket name, if different) at the top of
+   `deploy.sh`:
+   ```bash
+   PROJECT_ID="your-project-id"
+   BUCKET_NAME="your-hw2-bucket-name"
+   ```
+2. Make sure `gcloud` is authenticated and has permission to create
+   service accounts, IAM bindings, Pub/Sub resources, and Compute Engine
+   resources in that project (i.e. your account needs at least
+   `roles/owner` or an equivalent combination of `roles/iam.serviceAccountAdmin`,
+   `roles/resourcemanager.projectIamAdmin`, `roles/pubsub.admin`,
+   `roles/compute.admin`).
+3. Run it from inside `cs528-hw4/` (it also `cd`s to its own directory
+   internally, so the relative `service-a/`/`service-b/` metadata file
+   paths resolve regardless of where you invoke it from):
+   ```bash
+   cd cs528-hw4
+   ./deploy.sh
+   ```
+
+That single command creates:
+- `cs528-hw4-file-service` and `cs528-hw4-forbidden-service` service
+  accounts, each granted only the roles its VM actually needs (least
+  privilege — `storage.objectViewer` + `logging.logWriter` +
+  `pubsub.publisher` for the web server; `pubsub.subscriber` only for the
+  forbidden-country service).
+- The `cs528-hw4-forbidden-requests` Pub/Sub topic + subscription.
+- A static external IPv4 address (`cs528-hw4-webserver-ip`, regional,
+  Standard tier) and the `tcp:80` firewall rule.
+- `cs528-hw4-webserver` — boots, pulls `service-a/main.py` from its
+  instance metadata, and starts serving on port 80.
+- `cs528-hw4-forbidden-service` — boots, pulls `service-b/main.py` from
+  its instance metadata, and starts listening on Pub/Sub.
 
 ---
 
