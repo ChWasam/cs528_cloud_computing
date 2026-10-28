@@ -1,0 +1,6 @@
+google-cloud-storage
+google-cloud-logging
+google-cloud-pubsub
+pymysql
+sqlalchemy
+cloud-sql-python-connector[pymysql]
