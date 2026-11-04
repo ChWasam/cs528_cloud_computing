@@ -1,0 +1,7 @@
+google-cloud-storage
+pymysql
+sqlalchemy
+cloud-sql-python-connector[pymysql]
+scikit-learn
+pandas
+numpy
