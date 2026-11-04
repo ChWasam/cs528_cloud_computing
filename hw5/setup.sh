@@ -64,10 +64,12 @@ ensure_cloud_sql() {
       --database-version=MYSQL_8_4 --edition=ENTERPRISE --tier=db-custom-4-16384 \
       --region="$REGION" --availability-type=ZONAL --storage-type=SSD --storage-size=10GB \
       --root-password="$DB_PASS" --no-deletion-protection
-    python3 setup_schema.py
   fi
 }
 ensure_cloud_sql
+
+echo "== Database schema (idempotent — safe even if tables already exist) =="
+python3 setup_schema.py
 
 echo "== Service accounts =="
 run gcloud iam service-accounts create "$WEBSERVER_SA" \

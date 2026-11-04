@@ -1,10 +1,13 @@
 import json
 import logging
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs
 
 import sqlalchemy
@@ -19,6 +22,10 @@ BUCKET_NAME = "bu-cs528-your-chwasam-hw2"
 BLOB_PREFIX = "data/"
 PORT = 80
 FORBIDDEN_TOPIC = "cs528-hw4-forbidden-requests"
+# Shared by FileServer's executor and the DB engine's pool — each worker
+# thread holds one DB connection open for its whole life (never returned to
+# the pool), so the pool must allow at least this many checked-out at once.
+MAX_WORKERS = 8
 
 # Countries the US bans export of sensitive cryptographic material to.
 FORBIDDEN_COUNTRIES = {
@@ -60,25 +67,37 @@ def _get_db_connection():
         user=DB_USER,
         password=DB_PASS,
         db=DB_NAME,
-        # Without these, a stuck DB call hangs forever and — since the server
-        # is single-threaded with one shared connection — freezes every other
-        # request too, including ones that don't touch the database at all.
-        # Bounded timeouts turn that into a clean exception instead, which
-        # the request handler (see _db_execute below) can recover from.
+        # Without these, a stuck DB call hangs forever — tying up whatever
+        # worker thread is on it. Bounded timeouts turn that into a clean
+        # exception instead, which the request handler (see _db_execute
+        # below) can recover from.
         connect_timeout=10,
         read_timeout=15,
         write_timeout=15,
     )
 
 
-db_pool = sqlalchemy.create_engine("mysql+pymysql://", creator=_get_db_connection)
+db_pool = sqlalchemy.create_engine(
+    "mysql+pymysql://",
+    creator=_get_db_connection,
+    pool_size=MAX_WORKERS,
+    max_overflow=0,
+)
 
-# A single connection, opened once and kept open for the life of the process
-# rather than opened/closed per request — avoids re-establishing a connection
-# on every insert. Safe to share without locking since FileServer handles one
-# request at a time. Not constant — _db_execute() below replaces it with a
-# fresh connection if it ever goes bad.
-db_conn = db_pool.connect()
+# Each worker thread gets its own connection, opened once on first use and
+# kept open for every request that thread ever handles — never closed and
+# reopened per request (that pattern, e.g. `with pool.connect() as c:`,
+# throws the connection away on every request, which is the opposite of what
+# we want). threading.local() gives each thread its own slot for this.
+_thread_local = threading.local()
+
+
+def _get_thread_db_conn():
+    conn = getattr(_thread_local, "conn", None)
+    if conn is None:
+        conn = db_pool.connect()
+        _thread_local.conn = conn
+    return conn
 
 _INSERT_REQUEST = sqlalchemy.text(
     "INSERT INTO requests "
@@ -94,14 +113,16 @@ _INSERT_ERROR = sqlalchemy.text(
 # Cumulative per-stage timing, high-resolution (time.perf_counter) — four
 # buckets matching the assignment's categories: parsing/extracting headers,
 # reading the file from Cloud Storage, sending the response, and writing to
-# the database. Server is single-threaded, so no locking is needed. Reset on
-# process restart; read any time via GET /__stats.
+# the database. Multiple worker threads update this concurrently, so updates
+# are protected by a lock. Reset on process restart; read any time via
+# GET /__stats.
 _TIMINGS = {
     "header_extract": [0.0, 0],  # [total_seconds, count]
     "storage_read": [0.0, 0],
     "send_response": [0.0, 0],
     "db_insert": [0.0, 0],
 }
+_TIMINGS_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -111,8 +132,9 @@ def _timed(category):
         yield
     finally:
         elapsed = time.perf_counter() - start
-        _TIMINGS[category][0] += elapsed
-        _TIMINGS[category][1] += 1
+        with _TIMINGS_LOCK:
+            _TIMINGS[category][0] += elapsed
+            _TIMINGS[category][1] += 1
 
 
 def _stats_payload():
@@ -163,27 +185,39 @@ def extract_request_fields(headers):
 
 
 def _db_execute(stmt, params):
-    """Runs one statement on the shared connection and commits. If the
+    """Runs one statement on this thread's own connection and commits. If the
     connection has gone bad (e.g. a prior call timed out mid-request and left
-    it broken), gets a fresh one and retries once rather than taking the
-    whole server down with it. Gives up silently after that — a single lost
-    row beats a server that can no longer serve any request at all."""
-    global db_conn
+    it broken), gets a fresh one for this thread and retries once rather than
+    taking the whole server down with it. Gives up silently after that — a
+    single lost row beats a server that can no longer serve any request at
+    all."""
+    conn = _get_thread_db_conn()
     try:
-        db_conn.execute(stmt, params)
-        db_conn.commit()
+        conn.execute(stmt, params)
+        conn.commit()
+        return
     except Exception:
         logging.exception("DB call failed, replacing connection and retrying once")
         try:
-            db_conn.close()
+            conn.close()
         except Exception:
             pass
+        _thread_local.conn = None
+
+    try:
+        conn = _get_thread_db_conn()
+        conn.execute(stmt, params)
+        conn.commit()
+    except Exception:
+        logging.exception("DB call failed again after reconnect — giving up on this row")
+        # Discard this connection too — if we left it cached, the next
+        # request on this thread would reuse a connection already proven
+        # bad, fail immediately, and lose one more row before recovering.
         try:
-            db_conn = db_pool.connect()
-            db_conn.execute(stmt, params)
-            db_conn.commit()
+            conn.close()
         except Exception:
-            logging.exception("DB call failed again after reconnect — giving up on this row")
+            pass
+        _thread_local.conn = None
 
 
 def insert_request_row(fields, is_banned, requested_file):
@@ -208,9 +242,8 @@ class FileRequestHandler(BaseHTTPRequestHandler):
     # Bounds socket reads/writes with this client (both directions — this
     # sets the underlying socket's timeout). Without it, a client that stalls
     # mid-connection (half-dead, never reads the response) makes
-    # self.wfile.write() block forever — and since the server is
-    # single-threaded, that freezes every other request too, the same class
-    # of problem the DB connection timeout was added to prevent.
+    # self.wfile.write() block forever, tying up whatever worker thread is on
+    # it — the same class of problem the DB connection timeout prevents.
     timeout = 30
 
     def do_GET(self):
@@ -248,8 +281,8 @@ class FileRequestHandler(BaseHTTPRequestHandler):
             message = json.dumps({"country": country, "filename": filename}).encode("utf-8")
             try:
                 # Bounded for the same reason as the DB connection and client
-                # socket: an unbounded blocking call on this single-threaded
-                # server can freeze every other request too.
+                # socket: an unbounded blocking call ties up a worker thread
+                # indefinitely.
                 publisher.publish(topic_path, message).result(timeout=10)
             except Exception:
                 logging.exception("Pub/Sub publish failed or timed out — continuing anyway")
@@ -282,11 +315,19 @@ class FileRequestHandler(BaseHTTPRequestHandler):
             insert_request_row(fields, is_banned, filename)
 
     def _respond(self, status, body, content_type="text/plain; charset=utf-8"):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        # Swallow send failures here (e.g. BrokenPipeError from a client that
+        # already disconnected) instead of letting them propagate out of
+        # _serve_file() — a failed response must not skip the db_insert call
+        # that comes after it. The request was still received and processed;
+        # we want that recorded even if we couldn't deliver the response.
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            logging.exception("Failed to send response (client likely disconnected)")
 
     def log_message(self, format, *args):
         logging.info("%s - %s", self.address_string(), format % args)
@@ -301,23 +342,40 @@ class FileRequestHandler(BaseHTTPRequestHandler):
             self.command,
             extra={"json_fields": {"method": self.command, "path": self.path}},
         )
-        insert_error_row(self.path.lstrip("/"), 501)
+        with _timed("db_insert"):
+            insert_error_row(self.path.lstrip("/"), 501)
 
 
-class FileServer(HTTPServer):
+class FileServer(ThreadingMixIn, HTTPServer):
     # HW4 deliberately shrank this to 1 to force failures under light load
-    # for its stress test. HW5's goal is the opposite — most of the 100,000
-    # requests from 2 concurrent clients should actually succeed so there's
-    # real data to analyze — so this is raised well above the default (5) to
-    # give slack for the two clients' requests landing close together on
-    # this still-deliberately-single-threaded server.
+    # for its stress test. HW5/6's goal is the opposite — no request should
+    # be dropped — so this is raised well above the default (5).
     request_queue_size = 64
+    daemon_threads = True
+
+    # ThreadingMixIn by default spawns a brand-new, short-lived thread per
+    # request — that thread dies right after, so a DB connection created on
+    # it can't be reused for the next request (defeats the point of keeping
+    # connections alive). Routing through a fixed-size ThreadPoolExecutor
+    # instead reuses the same bounded set of worker threads across every
+    # request, so each worker's thread-local DB connection (see
+    # _get_thread_db_conn) really does stay open across many requests.
+    def __init__(self, *args, max_workers=MAX_WORKERS, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="worker"
+        )
+
+    def process_request(self, request, client_address):
+        self._executor.submit(self.process_request_thread, request, client_address)
 
 
 if __name__ == "__main__":
-    # Single-threaded on purpose: requests are handled one at a time, so
-    # capacity under load is governed by request_queue_size (the TCP accept
-    # backlog) rather than being hidden behind per-request threads.
+    # Multi-threaded with a bounded worker pool: concurrent requests drain
+    # the TCP accept backlog instead of piling up behind one another, so a
+    # slow request (e.g. a GCS read) no longer blocks every other request —
+    # including ones that would otherwise time out client-side and get
+    # dropped before the server ever accepts them.
     server = FileServer(("", PORT), FileRequestHandler)
     logging.info("Serving on port %d", PORT)
     server.serve_forever()
