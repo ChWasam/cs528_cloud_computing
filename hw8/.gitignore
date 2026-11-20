@@ -1,0 +1,9 @@
+/misc
+.env
+*.secret
+/SS
+TROUBLESHOOTING.md
+REPORT.md
+README.md
+concept.md
+*__pycache__/
