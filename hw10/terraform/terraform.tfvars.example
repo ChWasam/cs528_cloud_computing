@@ -1,0 +1,8 @@
+project_id  = "your-gcp-project-id"
+region      = "us-central1"
+zone_a      = "us-central1-a"
+zone_b      = "us-central1-b"
+bucket_name = "your-hw2-bucket-name"
+db_user     = "root"
+db_name     = "requests_db"
+db_password = "replace-with-a-strong-password"

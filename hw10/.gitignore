@@ -1,0 +1,19 @@
+/misc
+.env
+*.secret
+/SS
+TROUBLESHOOTING.md
+REPORT.md
+concept.md
+PLAN.md
+*__pycache__/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+crash.log
+crash.*.log
+*.tfplan
