@@ -2,7 +2,7 @@
 # Continuous once-per-second requests against the LB, logging
 # timestamp/status/X-Zone, while webserver-a gets stopped partway through.
 cd "$(dirname "$0")/.."
-LB=35.232.114.132
+LB=34.170.159.217
 LOG=evidence/failover-client.log
 : > "$LOG"
 

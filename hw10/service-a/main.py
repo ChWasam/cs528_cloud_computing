@@ -341,7 +341,10 @@ class FileRequestHandler(BaseHTTPRequestHandler):
             self.command,
             extra={"json_fields": {"method": self.command, "path": self.path}},
         )
-        insert_error_row(self.path.lstrip("/"), 501)
+        fields = extract_request_fields(self.headers)
+        requested_file = self.path.lstrip("/")
+        insert_request_row(fields, fields["country"] in FORBIDDEN_COUNTRIES, requested_file)
+        insert_error_row(requested_file, 501, fields["time_of_day"])
 
 
 class FileServer(ThreadingMixIn, HTTPServer):
